@@ -3,6 +3,16 @@
 > Schemas, endpoints, auth flow, pagination, GL accounts, and database mirror schemas.
 > The patterns documented here are **verified against the live ST production API** through 2026-05.
 
+## Table of Contents
+- [OAuth2 client_credentials](#oauth2-client_credentials)
+- [Endpoint reference](#endpoint-reference)
+- [Response schemas](#response-schemas)
+- [GL accounts](#gl-accounts)
+- [D1 mirror schemas (reference)](#d1-mirror-schemas-reference)
+- [Sync architecture (reference)](#sync-architecture-reference)
+- [Common SQL queries](#common-sql-queries)
+- [Quick reference: creating pricebook items via API](#quick-reference-creating-pricebook-items-via-api)
+
 ---
 
 ## OAuth2 client_credentials
@@ -21,7 +31,7 @@ curl -X POST https://auth.servicetitan.io/connect/token \
   -d "grant_type=client_credentials&client_id=${ST_CLIENT_ID}&client_secret=${ST_CLIENT_SECRET}"
 ```
 
-Response: `{ "access_token": "...", "token_type": "Bearer", "expires_in": 57600 }` — 16 hours. Cache aggressively (KV with 15h TTL is a reasonable convention).
+Response: `{ "access_token": "...", "token_type": "Bearer", "expires_in": 900 }` — **900 seconds (15 minutes)** per ST OAuth 2.0 docs (`https://developer.servicetitan.io/docs/oauth20/`). Cache with a ~12–13 min TTL (never hours) to avoid both 401s and token-endpoint throttling.
 
 Per-request headers:
 
@@ -54,21 +64,21 @@ Base URL: `https://api.servicetitan.io/pricebook/v2/tenant/{tenantId}`
 | `POST` | `/materials` | Create material (`primaryVendor` required) |
 | `POST` | `/equipment` | Create equipment (`primaryVendor` required) |
 
-There is **no DELETE** for pricebook items. To remove a SKU, set `active: false` via PATCH.
+Although Pricebook v2 exposes `DELETE /{type}/{id}`, **do not hard-delete SKUs in production** — deactivate with `PATCH { "active": false }` so historical estimates/invoices retain intact references. (Sub-item links like `serviceMaterials` have no DELETE sub-route; see `service-links.md`.)
 
 ### Pagination
 
-Default and max `pageSize` is `200`. Response:
+Default `pageSize` is `50`; `200` and `500` are verified working on Pricebook v2 list endpoints (exact ceiling undocumented by ServiceTitan). Response:
 
 ```json
 { "data": [ ... ], "hasMore": true, "totalCount": null }
 ```
 
-Loop until `hasMore === false` or the current `data` array is empty. **Always set a safety cap** (e.g. 50 pages × 200 = 10,000 rows/table) — `hasMore` has occasionally been observed stuck at `true` on edge cases.
+Loop until `hasMore === false` or the current `data` array is empty. **Never treat a page cap (e.g. 50 pages × 200 = 10,000 rows) as proof a collection is complete** — mature tenants exceed 40,000 rows under `active=Any` (e.g., 46,220 services observed on a production multi-trade tenant as of 2026-08-01). Use a resumable cursor and report partial coverage explicitly.
 
 ### Rate limiting
 
-ST has historically published a "120 requests/minute" figure, but the enforced behavior is more lenient and varies by endpoint. The reliable pattern: don't preemptively throttle, **back off on 429**, retry with exponential delay (start at 2s, double, cap at 60s). At 250ms between sequential single-row writes, 258 PATCH/PUTs completed with 0 errors in real production batches.
+ServiceTitan's published default rate limit for regular APIs is **60 calls per second per application per tenant** (reporting APIs: 1 identical report/minute/tenant — `https://help.servicetitan.com/docs/default-api-rate-limitsfor-regular-apis-and-reporting-apis`). The reliable pattern: don't preemptively throttle hard, **back off on 429**, retry with exponential delay (start at 2s, double, cap at 60s). At 250ms between sequential single-row writes, 258 PATCH/PUTs completed with 0 errors in real production batches.
 
 ---
 
@@ -95,8 +105,8 @@ ST has historically published a "120 requests/minute" figure, but the enforced b
   "recommendations": [],
   "upgrades": [],
   "assets": [],
-  "serviceMaterials": [{ "skuId": "MAT-123", "quantity": 1 }],
-  "serviceEquipment": [{ "skuId": "EQ-456", "quantity": 1 }],
+  "serviceMaterials": [{ "skuId": 87654321, "quantity": 1 }],
+  "serviceEquipment": [{ "skuId": 11223344, "quantity": 1 }],
   "active": true,
   "crossSaleGroup": null,
   "paysCommission": true,
@@ -133,7 +143,7 @@ Verified key count: 38 keys returned on a list response (as of 2026-05-09). The 
   "cost": 8.25,
   "memberPrice": 12.00,
   "active": true,
-  "taxable": true,
+  "taxable": false,
   "unitOfMeasure": "EA",
   "account": "Revenue",
   "costOfSaleAccount": "Materials",
@@ -163,7 +173,7 @@ Note the read-shape asymmetry: `vendorPricingLinks` is the full read array; `pri
   "cost": 0,
   "memberPrice": 0,
   "active": true,
-  "taxable": true,
+  "taxable": false,
   "categories": [{ "id": 789, "name": "Heat Pump" }],
   "account": "Revenue",
   "brand": "ExampleBrand",
@@ -212,6 +222,13 @@ If you can't list GL accounts via the API: pull them from a CSV export of the pr
 ## D1 mirror schemas (reference)
 
 This is one tested D1 schema for mirroring the pricebook. Adapt for your database of choice.
+
+**⚠ If your upsert keys on `code`, treat `code` as the real primary key — not `id`.** A code-keyed
+upsert that renames-in-place (`ON CONFLICT(code) DO UPDATE`) silently orphans the OLD row when ST's
+own `code` changes on an existing item: the next sync inserts a fresh row under the new code and
+never touches the stale one, so a single live ST `id` can end up on two mirror rows. A bare `id`
+(skuId) lookup is then not reliable — resolve by `code`, or by `id` **+** a name match, never `id`
+alone. Verified against a live 200+ collision-checked pull on a mature multi-trade tenant.
 
 ### `pb_services`
 
@@ -342,11 +359,15 @@ Note: pricebook tables are commonly **gated out of an every-2-hour transactional
 ### Manual rebuild endpoint convention
 
 ```bash
-# Single table
-curl -X POST "https://<your-worker>.example.workers.dev/api/sync-full?table=pb_services" \
+# Single table — table= bypasses the min-interval gate; days=0 drops the
+# incremental date filter (full pull). This is the form to use after writes.
+curl -X POST "https://<your-worker>.example.workers.dev/api/sync-full?table=pb_services&days=0" \
   -H "X-Sync-Key: <your-sync-key>"
 
-# Full rebuild (all pricebook tables)
+# Full rebuild (all tables) — ⚠ if your sync has a per-table min-interval gate,
+# the bare form SKIPS any table synced within the gate window (verified
+# 2026-07-13: a 24h gate silently skipped pb_* after live writes). Pass table=
+# (or your implementation's force flag) when you need a guaranteed refresh.
 curl -X POST "https://<your-worker>.example.workers.dev/api/sync-full?days=0" \
   -H "X-Sync-Key: <your-sync-key>"
 ```
@@ -396,7 +417,7 @@ WHERE cost > 0 AND price = 0 AND active = 1
 ORDER BY cost DESC;
 ```
 
-This query is the standard early-warning for cost exposure — equipment is always statically priced, so non-zero cost with zero price means real margin risk.
+This query lists active equipment carrying cost with no hard catalog price. **It is a triage list, not a finding.** ⚠ Do not read the output as "cost exposure" or "these invoice at $0" — that reading assumed equipment is always statically priced, which is false (see [`cost-and-pricing.md`](cost-and-pricing.md) §3; it produced a false production-impact ticket, 2026-07-26). Most rows resolve to either a dynamically-priced service kit / template line or an unwired vendor-import catalog row. Trace each row's package/kit membership before escalating any of them.
 
 ### Materials with no primary vendor
 
@@ -462,13 +483,13 @@ curl -X POST "https://api.servicetitan.io/pricebook/v2/tenant/{tenantId}/materia
     "price": 25.00,
     "unitOfMeasure": "EA",
     "active": true,
-    "taxable": true,
+    "taxable": false,
     "account": "Revenue",
     "primaryVendor": { "vendorId": 222, "cost": 8.00, "active": true }
   }'
 ```
 
-Without `primaryVendor`, ST returns 400 "There must be exactly one vendor selected as Primary" **and rolls back the create** — a follow-up GET on the reported Sku.Id will return 404. `categories` can be added on a follow-up PATCH.
+Without `primaryVendor`, ST returns 400 "There must be exactly one vendor selected as Primary" **and rolls back the create** — a follow-up GET on the reported Sku.Id will return 404. `categories` can be passed on POST as `categories: [<int>]` or added on a follow-up PATCH. Note on `taxable`: real-property construction/installation contractors typically set `taxable: false` on services, materials, and equipment because materials are taxed at supplier purchase (e.g., in South Carolina under `SC Code § 12-36-110(1)(e)` and `SC Reg. 117-314.2`), whereas standalone retail sales of tangible personal property are taxed under `SC Code § 12-36-910` (with separately stated installation labor governed by `SC Reg. 117-313.3`). Confirm tax treatment with your CPA / state DOR before changing `taxable` defaults.
 
 ### PATCH (partial update)
 

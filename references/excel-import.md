@@ -3,6 +3,15 @@
 > Pattern for bulk-importing pricebook updates from Excel or CSV into ServiceTitan,
 > with read-after-write verification that catches silent-fail drops in real time.
 
+## Table of Contents
+- [Recommended file shapes](#recommended-file-shapes)
+- [Pipeline](#pipeline)
+- [Column → field type coercion table](#column--field-type-coercion-table)
+- [Worked example: 145-row HVAC material bulk-create](#worked-example-145-row-hvac-material-bulk-create)
+- [Sheet → API field mapping (services)](#sheet--api-field-mapping-services)
+- [Sheet → API field mapping (materials)](#sheet--api-field-mapping-materials)
+- [Anti-patterns](#anti-patterns)
+
 This is the most common "I need to update a lot of pricebook items at once" workflow. Operations or pricing analysts hand you a spreadsheet; you need to turn it into ST API calls without dropping fields, mis-categorizing items, or burning hours on retries.
 
 ## Recommended file shapes
@@ -30,7 +39,7 @@ RDP-6,6" Round Duct Pipe,6-inch round duct pipe,8.25,15.50,12.00,222,7.50,EA,tru
 
 Notes:
 - `primaryVendorId` + `primaryVendorCost` get packaged into the `primaryVendor` object on POST. Without `primaryVendorId`, the create fails with 400 and rolls back.
-- `categoryId` is **read on the create path but silently dropped on POST**. The pattern is: POST without it, then PATCH `categories: [<int>]`. The CSV column carries it through both steps.
+- `categoryId` is **read on the create path but silently dropped on POST**. Map the CSV column to `categories: [<int>]` on POST (verified 2026-08-01), then verify the saved category. Do not send singular `categoryId`.
 
 ### `equipment.csv`
 
@@ -40,9 +49,9 @@ UP16AZ24,Example 2-Ton Heat Pump,Features and benefits,1800,3500,3200,222,Exampl
 ```
 
 Notes:
-- Equipment is **always** statically priced — both `cost` and `price` matter and stick on POST.
+- Equipment has **no `useStaticPrices` flag**, and both `cost` and `price` stick on POST. But that doesn't make equipment "always statically priced" — leaving `price` at 0 is legitimate on a dynamic-pricing tenant. Set `cost` always; set `price` only for a hard catalog price. See [`cost-and-pricing.md`](cost-and-pricing.md) §3.
 - `typeId` and `variationsOrConfigurableEquipment` are read-only — don't include them. If equipment needs a Type, set it in the UI after create.
-- `isConfigurableEquipment` (boolean) is writable. Only the flag — variant records are separate entities and the linkage is UI-managed.
+- `isConfigurableEquipment` (boolean) is writable. Only the flag — variant records are separate entities and the API cannot link them. Link them in the UI; for the native `.xlsx` variants sheets see [`configurable-equipment-and-materials.md`](configurable-equipment-and-materials.md).
 
 ---
 
@@ -222,11 +231,14 @@ The importer must be **resumable**. If row 312 of 500 fails (network blip), you 
 After a successful batch, trigger your sync to bring D1 up to date with ST:
 
 ```bash
-curl -X POST "https://<your-worker>.example.workers.dev/api/sync-full?days=0" \
+# Target the table explicitly — a bare ?days=0 may respect a min-interval sync
+# gate and silently SKIP recently-synced pricebook tables (verified 2026-07-13:
+# a 24h gate skipped recent tables; table= bypasses it).
+curl -X POST "https://<your-worker>.example.workers.dev/api/sync-full?table=pb_materials&days=0" \
   -H "X-Sync-Key: <your-sync-key>"
 ```
 
-Don't mutate D1 directly — see [`write-safety.md`](write-safety.md) for why.
+`days=0` also drops the incremental date filter → full pull (needed when the write didn't bump `modifiedOn`). Don't mutate D1 directly — see [`write-safety.md`](write-safety.md) for why.
 
 ---
 
@@ -283,9 +295,9 @@ Without read-after-write verification, those 3 silent-drop rows would have looke
 | `useStaticPrices` | `useStaticPrices` | **Sticks on create but cannot be flipped via API post-create** |
 | `price` | `price` | Only meaningful if `useStaticPrices=true` |
 | `memberPrice` | `memberPrice` | Member-tier price |
-| ~~`cost`~~ | (silently dropped — omit from POST body) | UI-only |
-| `serviceMaterials` | `serviceMaterials: [{materialId, quantity}]` | Full-array PATCH semantics — see [`service-links.md`](service-links.md) |
-| `serviceEquipment` | `serviceEquipment: [{equipmentId, quantity}]` | Same |
+| ~~`cost`~~ | (silently dropped — omit from POST body) | UI, or the internal `/Settings/EditService` replay |
+| `serviceMaterials` | `serviceMaterials: [{skuId, quantity}]` | Full-array PATCH semantics (`skuId` is int ID) — see [`service-links.md`](service-links.md) |
+| `serviceEquipment` | `serviceEquipment: [{skuId, quantity}]` | Same (`skuId` is int ID) |
 
 ---
 
@@ -306,7 +318,7 @@ Without read-after-write verification, those 3 silent-drop rows would have looke
 | `taxable` | `taxable` | Boolean |
 | `account` | `account` | GL account string |
 | `costOfSaleAccount` | `costOfSaleAccount` | COGS GL account |
-| `categoryId` | (drop from POST; follow with PATCH `categories: [<int>]`) | Category drops on POST |
+| `categoryId` | `categories: [<int>]` on POST (verified 2026-08-01); never singular `categoryId` | Singular `categoryId` drops on POST; verify the saved category |
 
 ---
 

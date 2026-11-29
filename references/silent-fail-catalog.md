@@ -1,102 +1,78 @@
-# Silent-Fail Catalog
+# Silent-Fail & Broken-Filter Catalog
 
-> Complete catalog of fields the ServiceTitan API silently drops on POST and/or PATCH.
-> Every entry verified against the live production API. Dates indicate when the gotcha was first
-> observed; updates record subsequent re-verification.
+> Verified fields and query parameters that the ServiceTitan API silently ignores while returning
+> `HTTP 200 OK`. Every entry was confirmed against a live production tenant.
 
-The defining characteristic of these gotchas: **the API returns HTTP 200 OK with a normal-looking response body, but the field was never accepted.** No 4xx, no warning header, no log entry. Detection requires reading the record back and comparing.
+## Table of Contents
 
-## How to read this table
+- [Silent field drops on POST and PATCH](#silent-field-drops-on-post-and-patch)
+- [Broken read filters (query params ignored with 200 OK)](#broken-read-filters-query-params-ignored-with-200-ok)
+- [Global cross-type `code` uniqueness](#global-cross-type-code-uniqueness)
+- [2026-08-01 live verification notes](#2026-08-01-live-verification-notes)
+- [Read-after-write hash-compare recipe](#read-after-write-hash-compare-recipe)
 
-- **Drops on POST?** — sending the field in a CREATE request: yes = silently ignored.
-- **Drops on PATCH?** — sending the field in an UPDATE: yes = silently ignored.
-- **n/a** — endpoint doesn't accept this verb for this resource.
-- **Workaround** — the path that actually works.
-- **First seen / Re-verified** — dates of confirmation. Memory fades; verification dates matter.
+## Silent field drops on POST and PATCH
 
----
-
-## The catalog
-
-| Endpoint | Field | Drops on POST? | Drops on PATCH? | Workaround | First seen / Re-verified |
+| Endpoint | Field | Drops on POST? | Drops on PATCH? | Working path | Verified |
 |---|---|---|---|---|---|
-| `/services` | `cost` | yes | yes | UI-only, OR design around dynamic pricing (cost flows in via `serviceMaterials`) | 2026-04-17, re-verified 2026-05-08 |
-| `/services` | `useStaticPrice` (singular) | yes | yes | Use `useStaticPrices` (plural). Even then, doesn't flip on freshly-created services. | 2026-05-08 |
-| `/services` | `useStaticPrices` (plural) on freshly-created service | n/a | yes | Set in UI at creation time. Cannot be flipped via API after the service is created. | 2026-05-08 |
-| `/services` | `price` (on dynamic-pricing service, `useStaticPrices=false` or `null`) | n/a | yes | Static prices only stick when `useStaticPrices=true` — which can't be flipped via API. UI is the workaround. | 2026-04-17 |
-| `/materials` | `name` | yes | accepts | Use `displayName` on POST. PATCH `name` afterward if needed. | 2026-04 |
-| `/materials` | `categoryId` (singular, integer field) | yes | n/a | POST without it. Then PATCH `categories: [<int>]` (bare integer array — see "categories shape" entry below) | 2026-04 |
-| `/materials`, `/equipment` | `vendors: [...]` | yes | yes | Root-level `primaryVendor: { vendorId, cost, active }` (singular object). Without it on POST, ST returns 400 "There must be exactly one vendor selected as Primary" AND rolls back the create — follow-up GET on Sku.Id 404s. | canonical schema doc |
-| `/materials`, `/equipment` | `vendorPricingLinks: [...]` | yes | yes | Same as `vendors:` — `primaryVendor` is the only writable vendor field. `vendorPricingLinks` is the read shape only. | canonical schema doc |
-| `/equipment` | `typeId` | yes | yes | UI-only: Pricebook → Equipment → [item] → Type dropdown. | 2026-04 |
-| `/equipment` | `equipmentTypeId`, `type`, `equipmentType` (misspellings) | yes | yes | None — these aren't ST field names. Use `typeId` (UI-only) | 2026-04 |
-| `/equipment` | `variationsOrConfigurableEquipment` | yes | yes | UI-only: Pricebook → Equipment → [parent] → Configurable Equipment tab. Only `isConfigurableEquipment` (boolean) is writable. | 2026-04 |
-| `/equipment` | `isConfigurable` (wrong field name) | yes | yes | Use `isConfigurableEquipment` (correct field name). | tool-catalog errata 2026-04-22 |
-| `/categories` | `name` | n/a | yes | UI-only renames. `active` toggle PATCH works fine — verified across multiple categories 2026-04-27. | 2026-04-27 |
-| `/sales/v2/.../estimates/{id}` | `status: "Dismissed"` / `"Sold"` / `"Open"` | n/a | yes | Use dedicated action endpoints: `PUT /{id}/sell` (body `{soldBy: <techId>}`), `PUT /{id}/dismiss` (body `{}`), `PUT /{id}/unsell` (body `{}`). `modifiedOn` doesn't even bump on the PATCH attempt. | 2026-05-10 |
-| `/jpm/v2/.../job-types[/{id}]` | `isSmartDispatched` | yes | yes | UI-only: Settings → Operations → Job Types → edit → Smart Dispatch. Field is API-readable but not API-writable. | 2026-05-09 |
-| `/settings/v2/.../technicians/{techId}` | `roleIds: [<int>]` (plural array) | n/a | yes | Use `{roleId: <int>}` (singular int) in the body. Read shape returns `roleIds: [<int>]` array; write shape expects singular. | 2026-04 |
-| `/taskmanagement/...` | any field on PATCH/PUT | n/a | yes | Task management is **read + create only**. Updates fail silently across all fields. | 2026-04 |
-| body root, any pricebook endpoint | `categories: [{id: <int>}]` (object array shape) | yes | yes | Use the bare integer array `categories: [<int>]`. Object shape returns 400 deserialization error — this one at least is loud. | canonical schema doc |
-| URL path | `/task-management/` (with hyphen) | n/a | n/a | Correct path is `/taskmanagement/` (no hyphen). Wrong path 404s. Not silent, but easy to mis-type. | path-corrections middleware doc |
+| `/services` | `cost` | yes | yes | ST UI / internal `EditService`, or dynamic `serviceMaterials` cost flow | 2026-04-17, 2026-07-18 |
+| `/services` | `useStaticPrice` (singular) | yes | yes | Use plural `useStaticPrices` (create/UI) | 2026-05-08 |
+| `/services` (existing) | `useStaticPrices` (plural) | n/a | yes | Set in ST UI; cannot flip post-create via public PATCH | 2026-05-08 |
+| `/services` (dynamic) | `price` | n/a | yes | Ignored while `useStaticPrices` is `false` or `null` | 2026-04-17 |
+| `/materials` | `name` | yes | accepts | Send `displayName` on POST; `PATCH` `name` later if needed | 2026-04 |
+| `/materials` | `categoryId` (singular) | yes | n/a | Send `categories: [<int>]` bare integer array | 2026-08-01 |
+| `/materials`, `/equipment` | `vendors`, `vendorPricingLinks` | yes | yes | Use `primaryVendor: {vendorId, cost, active}` + `otherVendors` (`vendorPricingLinks` is read-only) | 2026-04 |
+| `/equipment` | `typeId` (`equipmentTypeId`, `type`) | yes | yes | ST UI Equipment Type dropdown or Excel `Equipment Type` import | 2026-04 |
+| `/equipment` | `variationsOrConfigurableEquipment` | yes | yes | ST UI Configurable tab or Excel `EquipmentVariants` import (`isConfigurableEquipment` bool works) | 2026-04, 2026-07-17 |
+| `/equipment` | `isConfigurable` | yes | yes | Use `isConfigurableEquipment` | 2026-04-22 |
+| `/categories/{id}` | `name` | n/a | yes | Rename in ST UI (`active` toggle works via PATCH) | 2026-04-27 |
+| `/categories/{id}` (Materials) | `parentId` | n/a | yes | Services `parentId` PATCH works; Materials `parentId` PATCH silently no-ops (POST leaf + move items + deactivate old) | 2026-07-16 |
+| `/sales/v2/.../estimates/{id}` | `status` | n/a | yes | `PUT /{id}/sell`, `PUT /{id}/dismiss`, `PUT /{id}/unsell` | 2026-05-10 |
+| `/jpm/v2/.../job-types/{id}` | `isSmartDispatched` | yes | yes | ST UI / internal `POST /Settings/EditJobType` | 2026-06-09 |
+| `/settings/v2/.../business-units/{id}` | `officialName` | n/a | yes | ST UI (`externalData` only on public PATCH) | 2026-09 |
+| `/settings/v2/.../technicians/{id}` | `roleIds: [<int>]` | n/a | yes | Write singular `roleId: <int>` | 2026-04 |
+| `/taskmanagement/...` | any field on PATCH/PUT | n/a | yes | Read + create only (note path has no hyphen: `/taskmanagement/`) | 2026-04 |
+| Any pricebook endpoint | `categories: [{"id": <int>}]` | 400 error | 400 error | Send bare integer array `categories: [<int>]` | 2026-04 |
 
----
+## Broken read filters (query params ignored with 200 OK)
 
-## Verification recipe (read-after-write hash compare)
+| Endpoint | Ignored query param(s) | Honored alternative | Verified |
+|---|---|---|---|
+| `/pricebook/v2/.../services`, `/materials`, `/equipment` | `search`, `code`, `codes` | Paginate and filter client-side (`createdOnOrAfter` **is** honored on `/services`) | 2026-07-13 |
+| `/sales/v2/.../estimate-templates` | `createdOnOrAfter` | Returns historical rows (e.g., 2021) — paginate and filter client-side | 2026-08-01 |
 
-The pattern that catches every silent drop:
+**Pagination scale note:** `active=Any` returns inactive rows first and can be 10–20× larger than `active=True`. Scan `active=True` first; if absent, run a resumable `active=Any` scan before concluding a code is unused.
+
+## Global cross-type `code` uniqueness
+
+`code` is globally unique across **services, materials, equipment, AND discounts & fees combined**, including **inactive** items. Collisions fail loudly on `POST` with `400 {"errors":{"Name":["Please update the Name (code) ... with a unique value..."]}}`. Treat that `400` as authoritative proof an active or inactive holder exists — locate and inspect the holder before inventing a duplicate SKU.
+
+## 2026-08-01 live verification notes
+
+| Behavior | Observed result | Required handling |
+|---|---|---|
+| Post-create verify `404` / wrapper timeout | 13/13 creates that returned early verify-read `404` or 180s wrapper timeout had landed on subsequent live reads | Treat as ambiguous; re-read with bounded backoff (`2s -> 5s -> 15s -> 30s -> 60s`) before retrying |
+| Estimate-template create with inactive SKU | Active service SKU succeeded; inactive SKU returned `"SKU not found"` | Confirm referenced SKUs are `active=true` before template create |
+| Material `POST` with `categories: [<int>]` | Retained category on read-back (singular `categoryId` remains dropped) | Use bare integer array and verify on `GET` |
+| Category `POST` null proxy response | Category existed on live read despite all-null wrapper body | Verify live before retrying |
+
+## Read-after-write hash-compare recipe
 
 ```js
 const writable = ['code', 'displayName', 'description', 'price', 'memberPrice',
                   'hours', 'isLabor', 'taxable', 'account', 'paysCommission',
                   'categories', 'serviceMaterials', 'serviceEquipment'];
 
-function hash(obj, keys) {
+function hashSlice(obj, keys) {
   const slice = {};
   for (const k of keys) slice[k] = obj[k];
   return crypto.createHash('sha256').update(JSON.stringify(slice)).digest('hex');
 }
 
-// 1. Pre-write: hash current state
-const pre = await stGet(`/services/${id}`);
-const preHash = hash(pre, writable);
-
-// 2. Execute the PATCH
+const preHash = hashSlice(await stGet(`/services/${id}`), writable);
 await stPatch(`/services/${id}`, body);
-
-// 3. Post-write: hash again
-const post = await stGet(`/services/${id}`);
-const postHash = hash(post, writable);
-
-// 4. If the hash didn't change, the write didn't either — even if HTTP was 200
+const postHash = hashSlice(await stGet(`/services/${id}`), writable);
 if (preHash === postHash && Object.keys(body).length > 0) {
-  throw new SilentDropError(`PATCH on /services/${id} silently dropped ${Object.keys(body).join(',')}`);
+  throw new Error(`PATCH /services/${id} silently dropped: ${Object.keys(body).join(',')}`);
 }
 ```
-
-Run this for every write. The 200ms cost of the follow-up GET is dwarfed by the cost of a 800-row "successful" import that didn't actually change anything.
-
-For batch operations, hash the **diff** (writable fields you intended to change) rather than the whole object — that way unrelated changes from other actors don't trip the alarm. See [`write-safety.md`](write-safety.md) for the full pattern.
-
----
-
-## When ST patches a gotcha
-
-ST does occasionally fix these. If you discover a documented field now sticks, please file a PR with:
-
-1. The gotcha you're invalidating (link to the row above)
-2. Your re-verification date
-3. Your tenant region if you know it (some fixes have been observed rolling out region-by-region)
-4. (Optional) The request/response that confirmed it now works
-
-We keep retired entries in the catalog with a strikethrough and a "fixed on [date], previously dropped on [verbs]" annotation rather than deleting them — they're useful for code that needs to support older tenant configurations.
-
----
-
-## Not in this catalog
-
-Some related ST gotchas live in adjacent reference files:
-
-- **Estimate template internal API read↔write asymmetries** (`skuReference` wrapping, `isAddon` case, `summary` ↔ `description`) — these aren't drops, they're shape mismatches that return 500 NRE. See [`estimate-and-proposal-templates.md`](estimate-and-proposal-templates.md).
-- **Service-link removal pattern** (no DELETE endpoint; GET → filter → PATCH full array) — not a silent drop, just a missing verb. See [`service-links.md`](service-links.md).
-- **Dynamic vs static pricing model** (`useStaticPrices` tri-state) — see [`cost-and-pricing.md`](cost-and-pricing.md).

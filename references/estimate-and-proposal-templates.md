@@ -1,296 +1,58 @@
 # Estimate & Proposal Templates
 
-> The bit that **isn't** in the public `/sales/v2/` API.
-> Internal endpoints, read↔write schema asymmetries, status transitions, and Playwright-with-cookies auth.
+> Two API surfaces: the **public OAuth surface** (`/sales/v2/tenant/{tenantId}/estimate-templates`
+> and `/proposal-templates`, shipped ST-77.2, 2026-05-15 — the default path) and the **internal**
+> `/app/api/estimates/templates/*` surface (browser cookies — fallback only for proposal `categoryIds`).
 
-ServiceTitan estimate templates and proposal templates power the "build me a proposal" UX that field techs use to present multi-tier options to customers. Critically, the **template authoring endpoints are not in the public API** — they live at `/app/api/estimates/templates/*` under the same auth surface the ST web app uses.
+## Table of Contents
 
-If you've tried to find an estimate-template endpoint in `/sales/v2/` and come up empty, this is why.
+- [Which surface for which job](#which-surface-for-which-job)
+- [The public `/sales/v2/` surface — contract details](#the-public-salesv2-surface--contract-details)
+- [Status transitions on estimates (public API)](#status-transitions-on-estimates-public-api)
+- [Internal `/app/api/` fallback & read/write asymmetries](#internal-appapi-fallback--readwrite-asymmetries)
+- [Anti-patterns](#anti-patterns)
 
-## The public-API gap
+## Which surface for which job
 
-| What you want | Public API (`/sales/v2/`) | Internal API (`/app/api/`) |
+| Operation | Public `/sales/v2/tenant/{tenantId}/...` (OAuth) | Internal `/app/api/` (cookies) |
 |---|---|---|
-| Read an estimate template | ❌ No endpoint | ✅ `GET /estimates/templates/{id}` |
-| Create an estimate template | ❌ No endpoint | ✅ `POST /estimates/templates` |
-| Update an estimate template | ❌ No endpoint | ✅ `PUT /estimates/templates/{id}` |
-| Create a proposal template | ❌ No endpoint | ✅ `POST /estimates/templates/proposals` |
-| Read an estimate | ✅ `GET /sales/v2/.../estimates/{id}` | (same data, different shape) |
-| Transition estimate status | ❌ PATCH silently dropped | ✅ `PUT /sales/v2/.../estimates/{id}/sell` / `/dismiss` / `/unsell` |
+| Read estimate template(s) | `GET /estimate-templates/{id}` · list with `active=Any` | Legacy only |
+| Create estimate template | `POST /estimate-templates` (send top-level services; children auto-explode) | Legacy only |
+| Patch/rename estimate template | `PATCH /estimate-templates/{id}` (`name`, `internalName`, `summary`, `active`, `items`) | `PUT` (full write-shape rebuild) |
+| Soft-delete estimate template | `DELETE /estimate-templates/{id}` (`active=false`, reversible) | — |
+| Create proposal template | `POST /proposal-templates` (`name`, `proposalTypeId`, `businessUnitIds`, `estimateAssignments`) | Supported |
+| Set proposal `categoryIds` | Silently dropped on public PATCH | Internal `/app/api/` (cookies + `X-CSRF-Token`) |
+| Estimate status transition | `PUT /estimates/{id}/sell` · `/dismiss` · `/unsell` | n/a |
 
-The public `/sales/v2/estimates/*` API is **for transacting against existing estimates** (selling, dismissing, listing). Template authoring is `/app/api/`.
+## The public `/sales/v2/` surface — contract details
 
----
-
-## Auth: cookie injection from a browser session
-
-The `/app/api/` endpoints reject OAuth tokens — they require the same cookies a logged-in ST user's browser would send.
-
-Two paths to get there:
-
-### 1. Manual cookie capture (one-off scripts)
-
-Log in to your ST tenant in Chrome. F12 → Network tab → find any `/app/api/*` request → right-click → "Copy as cURL" → extract the `Cookie:` header.
-
-Use those cookies with `curl` or any HTTP client. **Important:** plain `curl` from a Linux box often fails with 401 anyway because ST's edge does TLS fingerprinting. You need a TLS fingerprint that matches Chrome.
-
-### 2. Playwright with cookie injection (programmatic)
-
-Use Playwright Chromium with `addCookies()` for the cookies you captured. The Chromium TLS handshake matches what ST expects, and `addCookies()` plus a target URL is enough to access `/app/api/*` paths.
-
-```js
-import { chromium } from 'playwright';
-
-const browser = await chromium.launch();
-const context = await browser.newContext();
-await context.addCookies(CAPTURED_COOKIES);  // array of {name, value, domain, path, ...}
-const page = await context.newPage();
-
-// Use page.evaluate to make fetch() calls from within the page context —
-// inherits the cookie jar automatically
-const result = await page.evaluate(async (url, body) => {
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  return { status: r.status, body: await r.json() };
-}, 'https://<tenant>.servicetitan.com/app/api/estimates/templates/proposals', payload);
-```
-
-This works because Playwright's `fetch` runs in the page context, picks up the cookie jar, and uses Chromium's TLS stack.
-
-ST does enforce 2FA on logins. There's no programmatic login flow — you have to log in once interactively, capture cookies, then replay them. Cookies have a multi-day TTL, so this is workable for batch operations but not for fully-automated daemons.
-
-For sessions where this pattern is used regularly, having a documented cookie-injection recipe (the QSC-internal version lives in the `st-forms` skill) is worth more than re-discovering it each time.
-
----
-
-## Estimate template — item shape (write)
-
-The write shape on estimate-template items is **dramatically different** from the read shape. This is the single biggest source of 500 errors when authoring templates programmatically.
-
-### Write shape (POST / PUT body)
-
-```json
-{
-  "id": -1709999999,
-  "skuReference": { "skuId": 12345678, "skuType": "Service" },
-  "businessUnitId": 100,
-  "generalLedgerAccountId": 42,
-  "description": "Replace blower motor",
-  "order": 1,
-  "taxable": false,
-  "isAddon": false,
-  "unitPrice": 850.00,
-  "totalPrice": 850.00,
-  "unitCost": 320.00,
-  "totalCost": 320.00,
-  "standardPrice": 850.00,
-  "memberPrice": 800.00,
-  "quantity": 1,
-  "soldHours": 1.5,
-  "estimatedLaborCost": 75.00,
-  "projectLabels": [],
-  "allowDiscounts": true,
-  "summary": ""
-}
-```
-
-Verified live 2026-05-05.
-
-### Read shape (GET response)
-
-```json
-{
-  "id": 987654321,
-  "skuId": 12345678,
-  "skuType": "Service",
-  "businessUnitId": 100,
-  "generalLedgerAccount": { "id": 42, "name": "Revenue" },
-  "description": "Replace blower motor",
-  "order": 1,
-  "isTaxable": false,
-  "isAddOn": false,
-  "unitPrice": 850.00,
-  ...,
-  "calculation": { ... },
-  "customFields": [...]
-}
-```
-
-### The asymmetries
-
-| Field | Write shape | Read shape | Note |
-|---|---|---|---|
-| ID on create | `id: -<timestamp>` (client-generated negative temp) | `id: <real integer>` | Send negative client-temp on POST; ST assigns the real ID and returns it |
-| SKU reference | `skuReference: { skuId, skuType }` (nested) | `skuId`, `skuType` (flat) | Sending flat in body → 500 NRE |
-| GL account | `generalLedgerAccountId: <int>` | `generalLedgerAccount: { id, name }` | Sending object in body → 500 NRE |
-| Tax flag | `taxable` | `isTaxable` | Different name. Sending `isTaxable` in body silently ignored. |
-| Add-on flag | `isAddon` (lowercase 'a') | `isAddOn` (capital O) | Case-sensitive. Sending `isAddOn` in body silently ignored. |
-| Description | `summary: "..."` (in body) | `description: "..."` (in response) | Different field name. Sending top-level `description` in the body is silently ignored. To set the customer-facing description you see in the UI, use `summary` in the body. |
-
-Sending the GET shape directly back as a PUT returns **500 Internal Server Error** with a NullReferenceException message — `calculation{}` and `customFields[]` aren't writable fields and confuse the deserializer.
-
-**Recipe:** to update an existing template, GET it, then build the PUT body **from scratch** using only writable-shape fields, copying field values across as needed. Don't try to mutate the read object in place.
-
----
-
-## Proposal template — create shape
-
-Verified live 2026-05-05:
-
-```
-POST /app/api/estimates/templates/proposals
-{
-  "name": "HVAC Replacement Proposal",
-  "internalName": "hvac-replace-proposal",
-  "description": "Three-tier replacement options",
-  "proposalTypeId": 5,
-  "businessUnitIds": [100, 101],
-  "categoryIds": [123, 456],
-  "active": true,
-  "status": 1,
-  "estimateAssignments": [
-    { "order": 1, "estimateTemplateId": 1001, "proposalTypeOptionId": 11 },
-    { "order": 2, "estimateTemplateId": 1002, "proposalTypeOptionId": 12 },
-    { "order": 3, "estimateTemplateId": 1003, "proposalTypeOptionId": 13 }
-  ]
-}
-```
-
-Returns: **200 OK with a bare integer as the body** (the new proposal ID). Not a wrapped `{id: ...}` object — just the raw int. This trips up clients that auto-parse JSON expecting an object.
-
-Asymmetry to know:
-
-- `proposalTypeOptionId` (write) vs `optionId` (read). Sending `optionId` in a write body is silently ignored.
-
----
+Verified live (2026-06-13 → 2026-08-01):
+- **Full-array replacement on `items`:** `GET` the template, filter/build the survivor list in the exact `GET` item shape (`skuId`, `skuType`, `parentItemId`), and `PATCH {"items": [...]}`. Sending `"items": []` deletes all lines (distinct from omitting `items`).
+- **`modifiedOn` freezes on item-level `PATCH`:** Item edits persist, but `modifiedOn` does **not** advance (`DELETE` does bump it). Verify by reading back item counts/SKUs, and trigger full (non-date-gated) mirror syncs after template item edits. Also note `/estimate-templates?createdOnOrAfter=...` ignores the date filter and returns old rows.
+- **Unique template names (`400` on collision):** Disambiguate bulk renames using real kit attributes (e.g., `(3/4 in)` vs `(1 in)`) rather than arbitrary numbers; deactivate true duplicates.
+- **Inactive service SKUs rejected on create:** `POST /estimate-templates` rejects inactive service SKUs with `"SKU not found"` — activate or verify `active=true` first. Also note `"The model field is required"` `400` errors on ASP.NET endpoints indicate whole-body JSON deserialization failure, **not** a missing `"model"` key.
+- **Auto-explode model:** Sending a kitted `Service` on `POST /estimate-templates` returns **only** the top-level service in the `POST` response body; ServiceTitan explodes `serviceMaterials`/`serviceEquipment` children asynchronously, visible on a follow-up `GET`. Never hand-patch exploded child lines in place — fix the source service kit and swap the top-level service line so ServiceTitan re-explodes cleanly.
 
 ## Status transitions on estimates (public API)
 
-This is a different problem from template authoring, but it's closely related and worth documenting here because the **shape of the fix is the same**: use the dedicated action endpoint, not PATCH.
+`PATCH /sales/v2/tenant/{tenantId}/estimates/{id}` with `{"status": "Dismissed"}` returns `200 OK` and **silently does nothing** (`modifiedOn` unchanged). Always use the dedicated `PUT` action endpoints:
+- `PUT /sales/v2/tenant/{tenantId}/estimates/{id}/sell` — body `{"soldBy": <technicianId>}`
+- `PUT /sales/v2/tenant/{tenantId}/estimates/{id}/dismiss` — body `{}`
+- `PUT /sales/v2/tenant/{tenantId}/estimates/{id}/unsell` — body `{}`
 
-### Don't
+## Internal `/app/api/` fallback & read/write asymmetries
 
-```
-PATCH /sales/v2/tenant/{tenantId}/estimates/{id}
-Body: { "status": "Dismissed" }
-→ 200 OK. modifiedOn doesn't change. The estimate is still Open.
-```
-
-Verified 2026-05-10 against multiple estimates. Silent ignore — does not bump `modifiedOn`, does not change `status`.
-
-### Do
-
-```
-PUT /sales/v2/tenant/{tenantId}/estimates/{id}/sell
-Body: { "soldBy": <technicianId> }
-→ 200 OK. Estimate is now Sold.
-
-PUT /sales/v2/tenant/{tenantId}/estimates/{id}/dismiss
-Body: {}
-→ 200 OK. Estimate is now Dismissed.
-
-PUT /sales/v2/tenant/{tenantId}/estimates/{id}/unsell
-Body: {}
-→ 200 OK. Returns a Sold estimate to Open.
-```
-
-Verified at scale: 258 dismissals via PUT, 250ms inter-request delay, 0 errors (2026-05-10).
-
-If you're building an MCP tool, plugin, or any abstraction over ST estimates, make sure your tool routes status changes through the action endpoints. Don't route them through a generic PATCH wrapper — the wrapper will return 200 OK and the operation will silently fail.
-
----
-
-## Why this matters for pricebook work
-
-Bulk pricing changes flow through estimate templates as well as the pricebook itself. A scenario like "we just raised diagnostic-fee pricing by 10%" requires touching:
-
-1. The `pb_services` items (PATCH each service's `price` if static, or update the cost-per-unit on linked materials if dynamic)
-2. **Every estimate template that references those services** — the per-item `unitPrice` on the template is a *snapshot* of the service price at template-creation time. Updating the pricebook doesn't auto-update existing templates.
-
-If you're orchestrating pricebook changes, planning the template-update pass is part of the work. The internal API access pattern (cookies + Playwright) is the path.
-
----
-
-## Worked example: update template item prices after a pricebook bump
-
-```js
-// 1. Read all proposal templates referencing the affected business units
-const proposals = await fetchInternalApi(
-  `/app/api/estimates/templates/proposals?businessUnitIds=100,101&active=true&pageSize=200`
-);
-
-// 2. For each proposal, walk its estimate assignments → fetch each template
-for (const p of proposals) {
-  for (const assignment of p.estimateAssignments) {
-    const template = await fetchInternalApi(`/app/api/estimates/templates/${assignment.estimateTemplateId}`);
-
-    // 3. Rebuild items array using the WRITE shape
-    const writeItems = template.items.map((item, idx) => {
-      const service = pricebookLookup[item.skuId];           // your fresh pricebook snapshot
-      return {
-        id: -(Date.now() + idx),                              // negative client temp
-        skuReference: { skuId: item.skuId, skuType: item.skuType },
-        businessUnitId: item.businessUnitId,
-        generalLedgerAccountId: item.generalLedgerAccount?.id,
-        description: item.description,
-        order: item.order,
-        taxable: item.isTaxable,                              // read isTaxable → write taxable
-        isAddon: item.isAddOn,                                // read isAddOn → write isAddon
-        unitPrice: service.price,                             // BUMP applied
-        totalPrice: service.price * item.quantity,
-        unitCost: service.cost,
-        totalCost: service.cost * item.quantity,
-        standardPrice: service.price,
-        memberPrice: service.memberPrice,
-        quantity: item.quantity,
-        soldHours: item.soldHours,
-        estimatedLaborCost: item.estimatedLaborCost,
-        projectLabels: item.projectLabels ?? [],
-        allowDiscounts: item.allowDiscounts ?? true,
-        summary: item.description,                            // read description → write summary
-      };
-    });
-
-    // 4. PUT the rebuilt template
-    await fetchInternalApi(`/app/api/estimates/templates/${assignment.estimateTemplateId}`, {
-      method: 'PUT',
-      body: { ...template, items: writeItems },
-    });
-  }
-}
-```
-
-Annoying, but tractable. The "rebuild items array from scratch using the write shape" is the core trick.
-
----
-
-## What about post-create UI-only fields?
-
-Some template fields are only settable via the UI and not via either the public or internal API. The two most common:
-
-- **Pricing-toggle on the template's underlying service** (`useStaticPrices=true/false`) — UI only post-create
-- **Brand / vendor metadata on linked equipment** — UI fields that don't have a write surface
-
-If your bulk update needs these, plan a UI follow-up pass after the API-driven bulk changes.
-
----
+`/app/api/estimates/templates/*` rejects OAuth Bearer tokens (`401`) and requires browser session cookies + `X-CSRF-Token` captured from an interactive MFA login. When `PUT`ing to the legacy internal endpoint, **do not echo the `GET` object** (`calculation` and `customFields` trigger `500 NullReferenceException`):
+- Write `id: -<timestamp>` (negative client temp int on new lines)
+- Write `skuReference: {"skuId": <int>, "skuType": "Service"}` (read is flat `skuId`, `skuType`)
+- Write `generalLedgerAccountId: <int>` (read is `generalLedgerAccount: {id, name}`)
+- Write `taxable` and `isAddon` (read is `isTaxable` and `isAddOn`)
+- Write `summary` for customer description (read returns it as `description`; top-level `description` on write is ignored)
+- On proposals, write `proposalTypeOptionId` (read returns `optionId`; `POST` returns a bare integer ID, not `{id}`).
 
 ## Anti-patterns
 
-- **PATCHing an estimate to change status.** Silently ignored. Use the action endpoints.
-- **Sending the read shape back as a write.** 500 NRE. Always rebuild the body from scratch in the write shape.
-- **Using the OAuth token for `/app/api/` calls.** Returns 401. Cookies only.
-- **Trying to script a fresh login.** 2FA gate. Capture cookies from a real interactive session.
-- **Assuming `proposalTypeOptionId` and `optionId` are interchangeable.** They are not — one is the write name, one is the read name.
-- **Trusting `description` (the top-level field) on PUT to set the customer-facing description.** Silently ignored. Use `summary` in the body; ST returns it as `description` on subsequent GETs.
-
----
-
-## See also
-
-- [`silent-fail-catalog.md`](silent-fail-catalog.md) — estimate status PATCH drop (2026-05-10 entry)
-- [`incidents-and-lessons.md`](incidents-and-lessons.md) — incident 2026-05-10 (estimate status silent-fail tool)
-- [`write-safety.md`](write-safety.md) — the same read-after-write hash-compare pattern applies to template updates
+- `PATCH`ing `/estimates/{id}` to change `status` instead of `PUT /{id}/sell|dismiss|unsell`.
+- Counting items from the `POST /estimate-templates` response instead of a follow-up `GET` after auto-explosion.
+- Relying on `modifiedOn` or `createdOnOrAfter` on `/sales/v2/.../estimate-templates`.
+- Hand-editing auto-exploded child rows on a template instead of updating the top-level service line.

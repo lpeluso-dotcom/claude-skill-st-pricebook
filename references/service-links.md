@@ -5,6 +5,18 @@
 
 A service in ST often "consumes" linked materials and/or equipment when invoiced. Under dynamic pricing, this is also how cost flows into the service — the service's effective cost = sum of linked-material costs × markup rules.
 
+## Table of Contents
+
+- [The shape](#the-shape)
+- [Adding a link](#adding-a-link)
+- [Removing a link (the "no DELETE" gotcha)](#removing-a-link-the-no-delete-gotcha)
+- [Replacing an entire link set](#replacing-an-entire-link-set)
+- [Detecting orphan links](#detecting-orphan-links)
+- [Linking equipment to a configurable parent's materials](#linking-equipment-to-a-configurable-parents-materials)
+- [The cost-flow chain](#the-cost-flow-chain)
+- [Anti-patterns](#anti-patterns)
+- [See also](#see-also)
+
 ## The shape
 
 Service objects carry two link arrays at the root:

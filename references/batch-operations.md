@@ -5,6 +5,20 @@
 
 A "batch" here means anything from ~10 to ~10,000 rows of writes. The patterns below scale across that range; for true bulk imports from a spreadsheet, see [`excel-import.md`](excel-import.md).
 
+## Table of Contents
+
+- [Core principles](#core-principles)
+- [Idempotency](#idempotency)
+- [Partial failures: never abort, always continue](#partial-failures-never-abort-always-continue)
+- [Retries with exponential backoff](#retries-with-exponential-backoff)
+- [Rate limiting reality check](#rate-limiting-reality-check)
+- [Chunking strategy](#chunking-strategy)
+- [Resumability via checkpoint file](#resumability-via-checkpoint-file)
+- [Reconciling the mirror](#reconciling-the-mirror)
+- [Detecting silent drops at batch scale](#detecting-silent-drops-at-batch-scale)
+- [Recovery from a half-applied batch](#recovery-from-a-half-applied-batch)
+- [Anti-patterns](#anti-patterns)
+
 ## Core principles
 
 1. **Every batch is resumable.** A network blip at row 312 of 500 should never force you to restart from row 0.
@@ -108,12 +122,12 @@ After max retries exhausted: log the row to the failure CSV with full error deta
 
 ## Rate limiting reality check
 
-ST publishes a "120 requests/minute" guideline. In practice:
+ServiceTitan's published REST API rate limit is **60 calls per second per application per tenant** (`https://help.servicetitan.com/docs/default-api-rate-limitsfor-regular-apis-and-reporting-apis`). In practice:
 
-- The enforced rate varies by endpoint and time of day
-- Preemptive throttling at 2/sec is fine and rarely hits limits
-- On a 429, back off and retry — don't preemptively rate-limit harder
-- Read endpoints tolerate much higher rates than write endpoints
+- Enforced burst behavior varies by endpoint and time of day
+- Sequential single-row writes at ~4/sec (250ms delay) stay well under the cap and rarely hit limits
+- On HTTP 429, honor `Retry-After` if present, otherwise back off exponentially and retry — don't preemptively throttle to a crawl
+- Read endpoints tolerate higher concurrency than write endpoints
 
 For sequential single-row writes, **250ms inter-request delay** has worked at production scale (258 sequential PUTs with 0 errors). For parallel writes (multiple workers writing concurrently), keep total throughput conservative — concurrent writers compound easily.
 

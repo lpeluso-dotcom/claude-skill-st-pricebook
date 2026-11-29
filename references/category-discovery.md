@@ -5,6 +5,19 @@
 
 Categories are how the ST pricebook organizes services, materials, and equipment for both UI navigation and reporting. Most established tenants have a couple hundred categories arranged in 2–4 levels of hierarchy.
 
+## Table of Contents
+
+- [API endpoint](#api-endpoint)
+- [Building the tree](#building-the-tree)
+- [Mirroring to D1](#mirroring-to-d1)
+- [Useful queries](#useful-queries)
+- [Renames are UI-only](#renames-are-ui-only)
+- [What DOES work via PATCH](#what-does-work-via-patch)
+- [Bulk consolidation pattern (verified 2026-04-27)](#bulk-consolidation-pattern-verified-2026-04-27)
+- [Categories on items: the integer array](#categories-on-items-the-integer-array)
+- [Category-related data quality alarms](#category-related-data-quality-alarms)
+- [Anti-patterns](#anti-patterns)
+
 ## API endpoint
 
 ```
@@ -177,9 +190,12 @@ If you discover this has been fixed in your tenant (ST does occasionally patch g
 
 ## What DOES work via PATCH
 
-- **`active: true/false`** — toggling category active state works via PATCH (verified 2026-04-27, used in production deactivations during a tenant consolidation).
+- **`active: true/false`** — toggling category active state works via PATCH (verified 2026-04-27; re-verified on a **Materials**-type category 2026-07-16, read-after-write confirmed).
 - **`businessUnitId`** — assigning categories to business units works.
-- **`parentId`** — moving a category to a different parent works (cascades — all child items move with it).
+- **`parentId`** — ⚠ **SPLIT BY `categoryType` (live-probed 2026-07-16):**
+  - **Services** categories: PATCH `parentId` **works** (probe on one Services category: it moved to the new parent, read-after-write confirmed, `modifiedOn` advanced; the real ids are left out of this copy).
+  - **Materials** categories: PATCH `parentId` is **SILENTLY IGNORED** — returns `success: true` with the response body already showing the *old* parentId unchanged (probe on one Materials category: the parent stayed the same across two attempts; the real ids are left out of this copy). Re-parenting a Materials category is **UI-only**.
+  - Consequence for Materials-tree reorgs: don't re-parent — **create the target leaf (POST) + move the ITEMS (`PATCH material.categories`) + deactivate the emptied old node (`active:false`)**. All three verified working for Materials.
 
 So the path to "rename" a category is actually a three-step:
 
@@ -231,7 +247,7 @@ async function consolidateCategories(sourceIds, targetId) {
 }
 ```
 
-Real example: a tenant collapsed 3 duplicate "Push-To-Connect Fittings" categories (IDs `62184739`, `62291289`, `62289918`) into one canonical category. After moving items and deactivating, the canonical category remained and the three duplicates dropped out of the UI dropdown.
+Real example: a tenant collapsed 3 duplicate "Push-To-Connect Fittings" categories (IDs `100101`, `100102`, `100103`) into one canonical category. After moving items and deactivating, the canonical category remained and the three duplicates dropped out of the UI dropdown.
 
 ---
 
